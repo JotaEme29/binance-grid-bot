@@ -141,6 +141,7 @@ guarda el estado en una rama dedicada **`bot-state`** (no toca `main`).
 
 | Acción | Comando |
 |---|---|
+| Ver estado (solo lectura: saldo, órdenes, PnL) | `python -m scripts.check` |
 | Pasada de mantenimiento | `python -m bot.main` |
 | Parada de emergencia (cancela + vende a USDT) | `python -m scripts.panic_close --yes` |
 | Parada de emergencia sin vender | `python -m scripts.panic_close --yes --no-sell` |

@@ -47,6 +47,7 @@ bot/
   main.py          run_tick(): UNA pasada del cron. Orquesta todo lo anterior.
 
 scripts/
+  check.py         Solo lectura: valida claves, muestra saldo/precio/órdenes/PnL y fee-check.
   suggest_grid.py  Sugerencia de rango desde volatilidad histórica (percentile/minmax/atr).
   init_grid.py     Inicializa/reinicia: fee-check, cancela todo, compra inventario base,
                    escribe estado nuevo, coloca el grid. Requiere --yes.
