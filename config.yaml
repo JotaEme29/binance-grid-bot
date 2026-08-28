@@ -1,0 +1,58 @@
+# =====================================================================
+#  Configuración del grid bot. TODO parámetro numérico es tuyo:
+#  el bot solo ejecuta estas reglas al pie de la letra, sin decidir nada
+#  por su cuenta. Ejecuta `python -m scripts.suggest_grid` para obtener
+#  una sugerencia de rango basada en volatilidad histórica.
+# =====================================================================
+
+# Par a operar. Debe existir en Binance Spot (formato ccxt: BASE/QUOTE).
+symbol: "BTC/USDT"
+
+# --- Rango del grid --------------------------------------------------
+# El bot compra en cada línea por debajo del precio y vende en cada
+# línea por encima. Si el precio sale del rango, se activan los frenos.
+grid:
+  lower: 90000.0          # límite inferior del rango (precio en QUOTE)
+  upper: 110000.0         # límite superior del rango
+  n_levels: 21            # nº de líneas de grid (>= 5). 21 líneas => 20 escalones
+  spacing: "geometric"    # "geometric" (recomendado) o "arithmetic"
+  dead_band_pct: 0.0015   # zona muerta ±0.15% alrededor del precio (evita fills taker)
+  max_orders_per_side: 6  # órdenes activas como máximo por lado (limita riesgo y llamadas API)
+
+# --- Tamaño de posición -------------------------------------------------
+sizing:
+  # Valor objetivo en QUOTE por cada orden del grid.
+  # Debe superar el mínimo de Binance (~5 USDT) con margen.
+  order_value_quote: 12.0
+  # Reparto máximo del capital en el activo base (deja reserva en USDT).
+  max_base_alloc_pct: 0.60
+  # Nunca dejar que la posición base supere este % del equity total.
+  max_position_pct: 0.70
+
+# --- Reinversión / compounding ---------------------------------------
+compounding:
+  enabled: true
+  # Cada cuántos días recalcular order_value_quote = equity / (2 * escalones).
+  every_days: 7
+  # Límite de cambio por recálculo para evitar saltos bruscos.
+  max_step_pct: 0.25
+
+# --- Frenos de seguridad (circuit breakers) ------------------------
+# Si CUALQUIERA salta: el bot cancela todo, se marca como PARADO y avisa.
+# En una parada "a la baja" ademas vende todo el base a USDT (queda plano).
+# Para reanudar hay que ejecutar `python -m scripts.init_grid` a mano.
+risk:
+  min_equity_quote: 150.0        # suelo de capital total; por debajo => parada
+  max_drawdown_pct: 12.0         # caida maxima desde el maximo de equity alcanzado
+  price_band_buffer_pct: 0.02    # margen fuera de [lower, upper] antes de parar
+  flatten_on_downside_halt: true # en parada a la baja, market-sell de todo el base a USDT
+
+# --- Comisiones -----------------------------------------------------
+fees:
+  taker_fee: 0.001            # 0.1% (0.00075 si pagas con BNB)
+  min_step_fee_multiple: 3.0  # exige que cada escalón sea >= 3x la comisión ida+vuelta
+
+# --- Operación ----------------------------------------------------
+runtime:
+  dry_run: false             # true = calcula y registra, pero NO envía órdenes
+  heartbeat_hours: 24        # cada cuántas horas mandar un resumen aunque no cambie nada

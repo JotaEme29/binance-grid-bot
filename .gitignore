@@ -1,0 +1,12 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+
+# Estado local (en CI se usa una rama dedicada 'bot-state')
+state/
+_state/
+*.log

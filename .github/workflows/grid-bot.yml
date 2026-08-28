@@ -1,0 +1,91 @@
+name: grid-bot
+
+# Ejecuta una pasada de mantenimiento del grid cada 15 minutos.
+# Las órdenes límite viven RESIDENTES en Binance: este cron solo las
+# mantiene y evalúa los frenos de seguridad. Si GitHub retrasa o se salta
+# alguna ejecución (es best-effort), las órdenes siguen puestas; lo único
+# que se retrasa es la reacción de los circuit breakers.
+#
+# AVISO: GitHub desactiva los workflows programados tras 60 días sin
+# actividad en el repo. Haz algún commit al menos una vez al mes, o
+# reactívalo desde la pestaña Actions.
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "tick = mantenimiento normal | panic = parada de emergencia"
+        type: choice
+        options: [tick, panic]
+        default: tick
+
+concurrency:
+  group: grid-bot
+  cancel-in-progress: false
+
+# Necesario para que el paso final pueda hacer push del estado a bot-state.
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout código
+        uses: actions/checkout@v4
+
+      - name: Recuperar estado (rama bot-state)
+        run: |
+          mkdir -p _state
+          REPO="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads "$REPO" bot-state >/dev/null 2>&1; then
+            rm -rf _state
+            git clone --branch bot-state --single-branch --depth 25 "$REPO" _state
+            echo "Estado recuperado de la rama bot-state."
+          else
+            git -C _state init -q
+            echo "La rama bot-state no existe todavía; se creará al terminar."
+          fi
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Dependencias
+        run: pip install -r requirements.txt
+
+      - name: Ejecutar
+        env:
+          BINANCE_API_KEY: ${{ secrets.BINANCE_API_KEY }}
+          BINANCE_API_SECRET: ${{ secrets.BINANCE_API_SECRET }}
+          BINANCE_TESTNET: ${{ vars.BINANCE_TESTNET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          STATE_DIR: ./_state
+        run: |
+          if [ "${{ github.event.inputs.action }}" = "panic" ]; then
+            python -m scripts.panic_close --yes
+          else
+            python -m bot.main
+          fi
+
+      - name: Guardar estado (push a bot-state)
+        if: always()
+        run: |
+          cd _state
+          [ -d .git ] || git init -q
+          git config user.name "grid-bot"
+          git config user.email "grid-bot@users.noreply.github.com"
+          git checkout -b bot-state 2>/dev/null || git checkout bot-state 2>/dev/null || true
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Sin cambios de estado."
+          else
+            git commit -q -m "state $(date -u +%FT%TZ) run #${{ github.run_number }}"
+            git push "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" HEAD:bot-state
+          fi

@@ -1,0 +1,250 @@
+"""Punto de entrada del cron: ejecuta UNA pasada de mantenimiento del grid.
+
+Códigos de salida:
+  0  ok (con o sin cambios)
+  1  error inesperado
+  2  configuración incoherente / grid no inicializado
+  3  freno de seguridad disparado (el bot queda PARADO)
+"""
+from __future__ import annotations
+
+import sys
+from datetime import datetime, timedelta, timezone
+
+from . import risk
+from .accounting import summarize_new_trades
+from .config import Config, load_config
+from .exchange import Exchange
+from .logging_setup import setup_logging
+from .notify import Notifier
+from .state import BotState, load_state, save_state
+from .strategy import reconcile
+
+log = setup_logging()
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _due(last_iso: str, period_days: float) -> bool:
+    """True si han pasado `period_days` desde `last_iso` (o si nunca se hizo)."""
+    if not last_iso:
+        return True
+    try:
+        last = datetime.fromisoformat(last_iso)
+    except ValueError:
+        return True
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return _now() - last >= timedelta(days=period_days)
+
+
+def _clamp_step(current: float, target: float, max_step_pct: float) -> float:
+    """Mueve `current` hacia `target` como mucho un `max_step_pct` relativo."""
+    if current <= 0:
+        return target
+    lo = current * (1.0 - max_step_pct)
+    hi = current * (1.0 + max_step_pct)
+    return max(lo, min(hi, target))
+
+
+def _apply_compounding(cfg: Config, state: BotState, equity: float, min_notional: float) -> float:
+    """Recalcula el valor por orden si toca (compounding). Devuelve el valor vigente.
+
+    El tamaño de orden sigue proporcionalmente al equity respecto al inicial:
+    si el equity sube un 10%, las órdenes nuevas suben un 10% (con tope por
+    recálculo y suelo en el mínimo del exchange). Si baja, se reduce (de-risk).
+    """
+    ov = state.order_value_quote or cfg.sizing.order_value_quote
+    if not cfg.compounding.enabled:
+        return ov
+    if not _due(state.last_resize_iso, cfg.compounding.every_days):
+        return ov
+
+    base_ov = cfg.sizing.order_value_quote
+    if state.start_equity > 0:
+        target = base_ov * (equity / state.start_equity)
+    else:
+        target = base_ov
+    ov_new = _clamp_step(ov, target, cfg.compounding.max_step_pct)
+    ov_new = max(ov_new, min_notional * 1.5)  # nunca por debajo del mínimo con margen
+
+    if abs(ov_new - ov) / max(ov, 1e-9) > 1e-6:
+        log.info("Compounding: valor/orden %.2f -> %.2f (equity %.2f)", ov, ov_new, equity)
+    state.last_resize_iso = _now().isoformat(timespec="seconds")
+    return ov_new
+
+
+def run_tick(config_path: str = "config.yaml") -> int:
+    cfg = load_config(config_path)
+    notifier = Notifier(cfg.secrets.telegram_bot_token, cfg.secrets.telegram_chat_id)
+    state = load_state(cfg.secrets.state_dir)
+
+    if state.halted:
+        log.warning(
+            "Bot PARADO (%s). No se opera. Ejecuta `python -m scripts.init_grid --yes` para reanudar.",
+            state.halt_reason or "sin motivo registrado",
+        )
+        return 0
+
+    if cfg.runtime.dry_run:
+        log.warning("dry_run=true: se calcula todo pero NO se envían órdenes.")
+
+    ex = Exchange(
+        cfg.secrets.binance_api_key,
+        cfg.secrets.binance_api_secret,
+        testnet=cfg.secrets.binance_testnet,
+        dry_run=cfg.runtime.dry_run,
+    )
+    mi = ex.market_info(cfg.symbol)
+
+    # --- Coherencia del grid ---------------------------------------
+    if not state.grid_id:
+        msg = "No hay grid inicializado. Ejecuta: python -m scripts.init_grid --yes"
+        log.error(msg)
+        notifier.send("⚠️ " + msg)
+        return 2
+    if state.grid_id != cfg.grid_id:
+        msg = (
+            f"config.yaml cambió (grid_id {state.grid_id} -> {cfg.grid_id}). "
+            "El bot no opera sobre un grid antiguo. Ejecuta init_grid de nuevo."
+        )
+        log.error(msg)
+        notifier.send("⚠️ " + msg)
+        return 2
+
+    # --- Equity, precio, balances --------------------------------
+    equity, price, bal = ex.equity_quote(cfg.symbol)
+    log.info(
+        "equity=%.2f %s | price=%.6g | base=%.8f | quote=%.2f",
+        equity, mi.quote, price, bal["total_base"], bal["total_quote"],
+    )
+
+    # --- Frenos de seguridad -------------------------------------
+    decision = risk.evaluate(
+        equity_quote=equity,
+        price=price,
+        grid_lower=cfg.grid.lower,
+        grid_upper=cfg.grid.upper,
+        min_equity_quote=cfg.risk.min_equity_quote,
+        max_drawdown_pct=cfg.risk.max_drawdown_pct,
+        price_band_buffer_pct=cfg.risk.price_band_buffer_pct,
+        peak_equity=state.peak_equity or equity,
+    )
+    state.peak_equity = decision.new_peak_equity
+
+    if decision.action == "halt":
+        log.error("FRENO DE SEGURIDAD: %s", decision.reason)
+        canceled = 0
+        try:
+            canceled = ex.cancel_all(cfg.symbol)
+        except Exception as exc:  # noqa: BLE001 - queremos parar sí o sí
+            log.exception("No se pudieron cancelar todas las órdenes: %s", exc)
+
+        sold = 0.0
+        if decision.flatten and cfg.risk.flatten_on_downside_halt:
+            try:
+                free_base = ex.balances(mi.base, mi.quote)["free_base"]
+                if free_base * price >= mi.min_notional:
+                    ex.market_sell_base(cfg.symbol, free_base)
+                    sold = free_base
+            except Exception as exc:  # noqa: BLE001
+                log.exception("No se pudo vender el base a mercado: %s", exc)
+
+        state.mark_halted(decision.reason)
+        save_state(cfg.secrets.state_dir, state)
+        notifier.send(
+            "🛑 <b>Bot PARADO</b>\n"
+            f"Motivo: {decision.reason}\n"
+            f"Órdenes canceladas: {canceled}\n"
+            f"Base vendido a mercado: {sold:.8f}\n"
+            f"Equity: {equity:.2f} {mi.quote}\n"
+            "Reanudar: revisar mercado y ejecutar init_grid"
+        )
+        return 3
+
+    # --- Compounding -------------------------------------------------
+    order_value = _apply_compounding(cfg, state, equity, mi.min_notional)
+    state.order_value_quote = order_value
+
+    # --- Reconciliación del grid --------------------------------
+    res = reconcile(
+        ex,
+        symbol=cfg.symbol,
+        grid_id=cfg.grid_id,
+        lower=cfg.grid.lower,
+        upper=cfg.grid.upper,
+        n_levels=cfg.grid.n_levels,
+        spacing=cfg.grid.spacing,
+        dead_band_pct=cfg.grid.dead_band_pct,
+        max_orders_per_side=cfg.grid.max_orders_per_side,
+        order_value_quote=order_value,
+        price=price,
+        equity_quote=equity,
+        balances=bal,
+        market=mi,
+        max_position_pct=cfg.sizing.max_position_pct,
+    )
+    log.info("Reconcile: %s", res.summary())
+
+    # --- Contabilidad de trades nuevos --------------------------
+    try:
+        trades = ex.recent_trades(cfg.symbol, state.last_trade_ts or None)
+        n_fills, _vol_q, fees_q, newest_ts = summarize_new_trades(
+            trades, state.last_trade_ts, quote=mi.quote, base=mi.base, price=price
+        )
+        state.fills_total += n_fills
+        state.cum_fees_quote += fees_q
+        state.last_trade_ts = newest_ts
+    except Exception as exc:  # noqa: BLE001 - la contabilidad no debe tumbar el tick
+        log.warning("No se pudo actualizar la contabilidad de trades: %s", exc)
+        n_fills = 0
+
+    # --- Notificaciones ----------------------------------------
+    heartbeat_due = _due(state.last_heartbeat_iso, cfg.runtime.heartbeat_hours / 24.0)
+    notify = res.changed or bool(n_fills) or heartbeat_due
+    if heartbeat_due:
+        state.last_heartbeat_iso = _now().isoformat(timespec="seconds")
+
+    # --- Persistir estado (una sola escritura) -------------------
+    state.touch_run()
+    save_state(cfg.secrets.state_dir, state)
+
+    if notify:
+        pnl = equity - state.start_equity if state.start_equity else 0.0
+        pct = (pnl / state.start_equity * 100.0) if state.start_equity else 0.0
+        emoji = "✅" if (res.changed or n_fills) else "📊"
+        notifier.send(
+            f"{emoji} <b>Grid {cfg.symbol}</b>\n"
+            f"Equity: {equity:.2f} {mi.quote} ({pnl:+.2f}, {pct:+.2f}%)\n"
+            f"Precio: {price:.6g}\n"
+            f"Fills nuevos: {n_fills} (total {state.fills_total})\n"
+            f"Comisiones acum.: {state.cum_fees_quote:.2f} {mi.quote}\n"
+            f"Órdenes: {res.summary()}\n"
+            f"Valor/orden: {order_value:.2f} {mi.quote}"
+        )
+
+    return 0
+
+
+def main() -> int:
+    try:
+        return run_tick()
+    except ValueError as exc:  # configuración inválida
+        log.error("Configuración: %s", exc)
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Error inesperado en el tick: %s", exc)
+        try:
+            cfg = load_config()
+            Notifier(
+                cfg.secrets.telegram_bot_token, cfg.secrets.telegram_chat_id
+            ).send(f"❗️ Error inesperado en el grid bot: {exc}")
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
