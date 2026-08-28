@@ -12,20 +12,20 @@ symbol: "BTC/USDT"
 # El bot compra en cada línea por debajo del precio y vende en cada
 # línea por encima. Si el precio sale del rango, se activan los frenos.
 grid:
-  lower: 90000.0          # límite inferior del rango (precio en QUOTE)
-  upper: 110000.0         # límite superior del rango
-  n_levels: 21            # nº de líneas de grid (>= 5). 21 líneas => 20 escalones
+  lower: 62000.0          # límite inferior del rango (precio en QUOTE)
+  upper: 84000.0          # límite superior del rango
+  n_levels: 7             # nº de líneas de grid (>= 5). 7 líneas => 6 escalones (~5.2% cada uno)
   spacing: "geometric"    # "geometric" (recomendado) o "arithmetic"
   dead_band_pct: 0.0015   # zona muerta ±0.15% alrededor del precio (evita fills taker)
-  max_orders_per_side: 6  # órdenes activas como máximo por lado (limita riesgo y llamadas API)
+  max_orders_per_side: 3  # órdenes activas como máximo por lado (limita riesgo y llamadas API)
 
 # --- Tamaño de posición -------------------------------------------------
 sizing:
   # Valor objetivo en QUOTE por cada orden del grid.
   # Debe superar el mínimo de Binance (~5 USDT) con margen.
-  order_value_quote: 12.0
+  order_value_quote: 8.0
   # Reparto máximo del capital en el activo base (deja reserva en USDT).
-  max_base_alloc_pct: 0.60
+  max_base_alloc_pct: 0.50
   # Nunca dejar que la posición base supere este % del equity total.
   max_position_pct: 0.70
 
@@ -42,8 +42,8 @@ compounding:
 # En una parada "a la baja" ademas vende todo el base a USDT (queda plano).
 # Para reanudar hay que ejecutar `python -m scripts.init_grid` a mano.
 risk:
-  min_equity_quote: 150.0        # suelo de capital total; por debajo => parada
-  max_drawdown_pct: 12.0         # caida maxima desde el maximo de equity alcanzado
+  min_equity_quote: 55.0         # suelo de capital total; por debajo => parada
+  max_drawdown_pct: 18.0         # caida maxima desde el maximo de equity alcanzado
   price_band_buffer_pct: 0.02    # margen fuera de [lower, upper] antes de parar
   flatten_on_downside_halt: true # en parada a la baja, market-sell de todo el base a USDT
 
