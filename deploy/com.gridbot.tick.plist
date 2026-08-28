@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.gridbot.tick</string>
+
+    <!-- Ejecuta el wrapper cada 15 min mientras el Mac esté despierto.
+         Dormido: no dispara; al despertar hace UNA pasada de puesta al día. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/migueldelgado/binance-grid-bot/scripts/run_tick.sh</string>
+    </array>
+
+    <key>StartInterval</key>
+    <integer>900</integer>
+
+    <!-- Corre también al cargar el agente, para feedback inmediato. -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <!-- stdout/stderr del propio launchd (el log útil es state/cron.log). -->
+    <key>StandardOutPath</key>
+    <string>/Users/migueldelgado/binance-grid-bot/state/launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/migueldelgado/binance-grid-bot/state/launchd.err.log</string>
+</dict>
+</plist>
