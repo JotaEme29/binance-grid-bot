@@ -1,0 +1,15 @@
+{
+  "grid_id": "05bfb1",
+  "halted": false,
+  "halt_reason": "",
+  "start_equity": 70.78662082,
+  "peak_equity": 70.78662082,
+  "order_value_quote": 8.0,
+  "cum_fees_quote": 0.0,
+  "fills_total": 0,
+  "last_trade_ts": 1787948341187,
+  "last_run_iso": "2026-08-28T20:19:01+00:00",
+  "last_resize_iso": "2026-08-28T20:19:01+00:00",
+  "last_heartbeat_iso": "2026-08-28T20:19:01+00:00",
+  "runs": 0
+}
