@@ -12,7 +12,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 from . import risk
-from .accounting import summarize_new_trades
+from .accounting import TradeSummary, summarize_new_trades
 from .config import Config, load_config
 from .exchange import Exchange
 from .logging_setup import setup_logging
@@ -189,17 +189,18 @@ def run_tick(config_path: str = "config.yaml") -> int:
     log.info("Reconcile: %s", res.summary())
 
     # --- Contabilidad de trades nuevos --------------------------
+    trades_summary = TradeSummary()
     try:
         trades = ex.recent_trades(cfg.symbol, state.last_trade_ts or None)
-        n_fills, _vol_q, fees_q, newest_ts = summarize_new_trades(
+        trades_summary = summarize_new_trades(
             trades, state.last_trade_ts, quote=mi.quote, base=mi.base, price=price
         )
-        state.fills_total += n_fills
-        state.cum_fees_quote += fees_q
-        state.last_trade_ts = newest_ts
+        state.fills_total += trades_summary.n_fills
+        state.cum_fees_quote += trades_summary.fees_quote
+        state.last_trade_ts = trades_summary.newest_ts
     except Exception as exc:  # noqa: BLE001 - la contabilidad no debe tumbar el tick
         log.warning("No se pudo actualizar la contabilidad de trades: %s", exc)
-        n_fills = 0
+    n_fills = trades_summary.n_fills
 
     # --- Notificaciones ----------------------------------------
     heartbeat_due = _due(state.last_heartbeat_iso, cfg.runtime.heartbeat_hours / 24.0)
@@ -212,20 +213,77 @@ def run_tick(config_path: str = "config.yaml") -> int:
     save_state(cfg.secrets.state_dir, state)
 
     if notify:
-        pnl = equity - state.start_equity if state.start_equity else 0.0
-        pct = (pnl / state.start_equity * 100.0) if state.start_equity else 0.0
-        emoji = "✅" if (res.changed or n_fills) else "📊"
         notifier.send(
-            f"{emoji} <b>Grid {cfg.symbol}</b>\n"
-            f"Equity: {equity:.2f} {mi.quote} ({pnl:+.2f}, {pct:+.2f}%)\n"
-            f"Precio: {price:.6g}\n"
-            f"Fills nuevos: {n_fills} (total {state.fills_total})\n"
-            f"Comisiones acum.: {state.cum_fees_quote:.2f} {mi.quote}\n"
-            f"Órdenes: {res.summary()}\n"
-            f"Valor/orden: {order_value:.2f} {mi.quote}"
+            _build_report(
+                cfg, mi, state, res, trades_summary,
+                equity=equity, price=price, order_value=order_value, ex=ex,
+            )
         )
 
     return 0
+
+
+def _build_report(
+    cfg: Config,
+    mi,
+    state: BotState,
+    res,
+    ts: TradeSummary,
+    *,
+    equity: float,
+    price: float,
+    order_value: float,
+    ex: Exchange,
+) -> str:
+    """Compone el mensaje de Telegram. La primera línea dice de qué tipo es:
+
+      🟢 OPERACIÓN       -> el bot compró y/o vendió de verdad en el mercado
+      🔧 ajuste del grid -> solo recolocó/canceló órdenes límite, sin ejecutar nada
+      📊 resumen         -> heartbeat informativo, no ha pasado nada
+    """
+    q = mi.quote
+    pnl = equity - state.start_equity if state.start_equity else 0.0
+    pct = (pnl / state.start_equity * 100.0) if state.start_equity else 0.0
+
+    lines: list[str] = []
+    if ts.n_fills:
+        lines.append(f"🟢 <b>{cfg.symbol} · OPERACIÓN</b>")
+        if ts.n_buys:
+            extra = f" (última @ {ts.last_buy_price:.0f})" if ts.last_buy_price else ""
+            lines.append(f"🟩 COMPRÓ {ts.n_buys}× · {ts.buy_quote:.2f} {q}{extra}")
+        if ts.n_sells:
+            extra = f" (última @ {ts.last_sell_price:.0f})" if ts.last_sell_price else ""
+            lines.append(f"🟥 VENDIÓ {ts.n_sells}× · {ts.sell_quote:.2f} {q}{extra}")
+    elif res.changed:
+        lines.append(f"🔧 <b>{cfg.symbol} · ajuste del grid</b>")
+        lines.append(
+            f"Órdenes recolocadas: +{res.placed_buys} compra / +{res.placed_sells} venta"
+            f" · canceladas {res.canceled}"
+        )
+        lines.append("Sin compras ni ventas ejecutadas.")
+    else:
+        lines.append(f"📊 <b>{cfg.symbol} · resumen periódico</b>")
+        lines.append("Sin operaciones desde el último aviso.")
+
+    in_range = cfg.grid.lower < price < cfg.grid.upper
+    rango = f"{cfg.grid.lower:.0f}–{cfg.grid.upper:.0f}"
+    lines.append("———")
+    lines.append(f"Equity: {equity:.2f} {q}  ·  PnL {pnl:+.2f} ({pct:+.2f}%)")
+    lines.append(
+        f"Precio: {price:.6g} {q}  ({'en rango' if in_range else '⚠️ FUERA DE RANGO'} {rango})"
+    )
+    try:
+        live = ex.grid_orders(cfg.symbol, cfg.grid_id)
+        nb = sum(1 for o in live if o.side == "buy")
+        nsx = sum(1 for o in live if o.side == "sell")
+        lines.append(f"Órdenes activas: {nb} compra / {nsx} venta")
+    except Exception:  # noqa: BLE001 - el conteo es cosmético
+        pass
+    lines.append(
+        f"Acumulado: {state.fills_total} fills · comisiones {state.cum_fees_quote:.2f} {q}"
+    )
+    lines.append(f"Valor/orden: {order_value:.2f} {q}")
+    return "\n".join(lines)
 
 
 def main() -> int:
