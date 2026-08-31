@@ -11,7 +11,7 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timedelta, timezone
 
-from . import risk
+from . import equitylog, risk
 from .accounting import TradeSummary, summarize_new_trades
 from .config import Config, load_config
 from .exchange import Exchange
@@ -211,6 +211,13 @@ def run_tick(config_path: str = "config.yaml") -> int:
     # --- Persistir estado (una sola escritura) -------------------
     state.touch_run()
     save_state(cfg.secrets.state_dir, state)
+    equitylog.append(
+        cfg.secrets.state_dir,
+        equity=equity,
+        price=price,
+        fills=state.fills_total,
+        fees=state.cum_fees_quote,
+    )
 
     if notify:
         notifier.send(
@@ -268,7 +275,13 @@ def _build_report(
     in_range = cfg.grid.lower < price < cfg.grid.upper
     rango = f"{cfg.grid.lower:.0f}–{cfg.grid.upper:.0f}"
     lines.append("———")
-    lines.append(f"Equity: {equity:.2f} {q}  ·  PnL {pnl:+.2f} ({pct:+.2f}%)")
+    lines.append(f"Equity: {equity:.2f} {q}  ·  PnL total {pnl:+.2f} ({pct:+.2f}%)")
+
+    var = equitylog.variations(cfg.secrets.state_dir, equity)
+    if var["day"] is not None:
+        wk = f"{var['week']:+.2f}" if var["week"] is not None else "—"
+        wk_lbl = "Semana (desde inicio)" if var["week_since_start"] else "Semana (~7d)"
+        lines.append(f"Día (~24h): {var['day']:+.2f} {q}  ·  {wk_lbl}: {wk} {q}")
     lines.append(
         f"Precio: {price:.6g} {q}  ({'en rango' if in_range else '⚠️ FUERA DE RANGO'} {rango})"
     )
