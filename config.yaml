@@ -8,6 +8,23 @@
 # Par a operar. Debe existir en Binance Spot (formato ccxt: BASE/QUOTE).
 symbol: "BTC/USDT"
 
+# Estrategia activa: "grid" (por defecto) o "trend" (seguidor de tendencia).
+strategy: "grid"
+
+# --- Seguidor de tendencia (solo si strategy: "trend") -------------
+# Una sola posición: todo en BASE o todo en QUOTE.
+#   Entra si, en la última vela CERRADA: cierre > EMA_fast > EMA_slow.
+#   Sale por trailing stop (cae trail_pct desde el máximo) o, si exit_on_cross,
+#   cuando EMA_fast cruza por debajo de EMA_slow.
+# Backtest: `python -m scripts.backtest_trend`. Migrar: `python -m scripts.init_trend --yes`.
+trend:
+  ema_fast: 10
+  ema_slow: 50
+  trail_pct: 0.20        # 20% desde el máximo alcanzado (0.02–0.5)
+  exit_on_cross: true    # segunda red: salir también si las medias se cruzan a la baja
+  timeframe: "1d"        # las decisiones usan velas de este tamaño
+  lookback_bars: 250     # cuántas velas cerradas se piden para las EMAs
+
 # --- Rango del grid --------------------------------------------------
 # El bot compra en cada línea por debajo del precio y vende en cada
 # línea por encima. Si el precio sale del rango, se activan los frenos.

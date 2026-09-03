@@ -54,6 +54,25 @@ class RiskCfg(BaseModel):
     flatten_on_downside_halt: bool = True
 
 
+class TrendCfg(BaseModel):
+    """Seguidor de tendencia con trailing stop (estrategia alternativa al grid)."""
+
+    ema_fast: PositiveInt = 10
+    ema_slow: PositiveInt = 50
+    trail_pct: float = Field(gt=0.02, le=0.5, default=0.20)
+    exit_on_cross: bool = True
+    timeframe: Literal["1h", "4h", "1d"] = "1d"
+    lookback_bars: PositiveInt = Field(ge=60, default=250)
+
+    @model_validator(mode="after")
+    def _check(self) -> "TrendCfg":
+        if self.ema_slow <= self.ema_fast:
+            raise ValueError("trend.ema_slow debe ser mayor que trend.ema_fast")
+        if self.lookback_bars <= self.ema_slow:
+            raise ValueError("trend.lookback_bars debe superar trend.ema_slow")
+        return self
+
+
 class FeesCfg(BaseModel):
     taker_fee: float = Field(gt=0.0, le=0.01)
     min_step_fee_multiple: float = Field(ge=1.0)
@@ -77,7 +96,9 @@ class Secrets(BaseModel):
 
 class Config(BaseModel):
     symbol: str
-    grid: GridCfg
+    strategy: Literal["grid", "trend"] = "grid"
+    grid: Optional[GridCfg] = None
+    trend: Optional[TrendCfg] = None
     sizing: SizingCfg
     compounding: CompoundingCfg
     risk: RiskCfg
@@ -85,23 +106,48 @@ class Config(BaseModel):
     runtime: RuntimeCfg
     secrets: Secrets
 
+    @model_validator(mode="after")
+    def _check_strategy(self) -> "Config":
+        if self.strategy == "grid" and self.grid is None:
+            raise ValueError("strategy: grid requiere el bloque 'grid' en config.yaml")
+        if self.strategy == "trend" and self.trend is None:
+            raise ValueError("strategy: trend requiere el bloque 'trend' en config.yaml")
+        return self
+
     # ----------------------------------------------------------------- #
     @property
     def grid_id(self) -> str:
-        """Hash corto (6 hex) que identifica esta geometría de grid.
+        """Hash corto (6 hex) que identifica la configuración activa.
 
-        Si cambias símbolo o rango, el `grid_id` cambia y el bot exige
-        volver a ejecutar `init_grid` en lugar de operar sobre un grid viejo.
+        Si cambias algo que afecta a la geometría (grid) o a las reglas
+        (trend), el id cambia y el bot exige re-inicializar en lugar de
+        operar sobre una configuración vieja. El campo de estado sigue
+        llamándose `grid_id` por compatibilidad.
         """
-        raw = "|".join(
-            [
-                self.symbol,
-                f"{self.grid.lower:.8f}",
-                f"{self.grid.upper:.8f}",
-                str(self.grid.n_levels),
-                self.grid.spacing,
-            ]
-        )
+        if self.strategy == "trend" and self.trend is not None:
+            raw = "|".join(
+                [
+                    "trend",
+                    self.symbol,
+                    str(self.trend.ema_fast),
+                    str(self.trend.ema_slow),
+                    f"{self.trend.trail_pct:.4f}",
+                    str(self.trend.exit_on_cross),
+                    self.trend.timeframe,
+                ]
+            )
+        else:
+            g = self.grid
+            assert g is not None  # garantizado por _check_strategy
+            raw = "|".join(
+                [
+                    self.symbol,
+                    f"{g.lower:.8f}",
+                    f"{g.upper:.8f}",
+                    str(g.n_levels),
+                    g.spacing,
+                ]
+            )
         return hashlib.sha1(raw.encode()).hexdigest()[:6]
 
 

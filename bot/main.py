@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import sys
 from datetime import datetime, timedelta, timezone
+from html import escape as _esc
 
-from . import equitylog, risk
+from . import equitylog, risk, trend
 from .accounting import TradeSummary, summarize_new_trades
 from .config import Config, load_config
 from .exchange import Exchange
@@ -19,6 +20,9 @@ from .logging_setup import setup_logging
 from .notify import Notifier
 from .state import BotState, load_state, save_state
 from .strategy import reconcile
+from .strategy_trend import reconcile_trend
+
+_TF_MS = {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
 
 log = setup_logging()
 
@@ -81,10 +85,12 @@ def run_tick(config_path: str = "config.yaml") -> int:
     notifier = Notifier(cfg.secrets.telegram_bot_token, cfg.secrets.telegram_chat_id)
     state = load_state(cfg.secrets.state_dir)
 
+    init_cmd = "init_trend" if cfg.strategy == "trend" else "init_grid"
+
     if state.halted:
         log.warning(
-            "Bot PARADO (%s). No se opera. Ejecuta `python -m scripts.init_grid --yes` para reanudar.",
-            state.halt_reason or "sin motivo registrado",
+            "Bot PARADO (%s). No se opera. Ejecuta `python -m scripts.%s --yes` para reanudar.",
+            state.halt_reason or "sin motivo registrado", init_cmd,
         )
         return 0
 
@@ -99,16 +105,16 @@ def run_tick(config_path: str = "config.yaml") -> int:
     )
     mi = ex.market_info(cfg.symbol)
 
-    # --- Coherencia del grid ---------------------------------------
+    # --- Coherencia de la configuración activa --------------------
     if not state.grid_id:
-        msg = "No hay grid inicializado. Ejecuta: python -m scripts.init_grid --yes"
+        msg = f"No hay configuración inicializada. Ejecuta: python -m scripts.{init_cmd} --yes"
         log.error(msg)
         notifier.send("⚠️ " + msg)
         return 2
     if state.grid_id != cfg.grid_id:
         msg = (
-            f"config.yaml cambió (grid_id {state.grid_id} -> {cfg.grid_id}). "
-            "El bot no opera sobre un grid antiguo. Ejecuta init_grid de nuevo."
+            f"config.yaml cambió (id {state.grid_id} -> {cfg.grid_id}). "
+            f"El bot no opera sobre una configuración antigua. Ejecuta {init_cmd} de nuevo."
         )
         log.error(msg)
         notifier.send("⚠️ " + msg)
@@ -122,16 +128,30 @@ def run_tick(config_path: str = "config.yaml") -> int:
     )
 
     # --- Frenos de seguridad -------------------------------------
-    decision = risk.evaluate(
-        equity_quote=equity,
-        price=price,
-        grid_lower=cfg.grid.lower,
-        grid_upper=cfg.grid.upper,
-        min_equity_quote=cfg.risk.min_equity_quote,
-        max_drawdown_pct=cfg.risk.max_drawdown_pct,
-        price_band_buffer_pct=cfg.risk.price_band_buffer_pct,
-        peak_equity=state.peak_equity or equity,
-    )
+    if cfg.strategy == "trend":
+        # En trend el control de drawdown es el propio trailing stop; aquí solo
+        # queda el suelo duro de capital como backstop catastrófico.
+        decision = risk.evaluate(
+            equity_quote=equity,
+            price=price,
+            grid_lower=0.0,
+            grid_upper=1e18,
+            min_equity_quote=cfg.risk.min_equity_quote,
+            max_drawdown_pct=100.0,
+            price_band_buffer_pct=0.0,
+            peak_equity=state.peak_equity or equity,
+        )
+    else:
+        decision = risk.evaluate(
+            equity_quote=equity,
+            price=price,
+            grid_lower=cfg.grid.lower,
+            grid_upper=cfg.grid.upper,
+            min_equity_quote=cfg.risk.min_equity_quote,
+            max_drawdown_pct=cfg.risk.max_drawdown_pct,
+            price_band_buffer_pct=cfg.risk.price_band_buffer_pct,
+            peak_equity=state.peak_equity or equity,
+        )
     state.peak_equity = decision.new_peak_equity
 
     if decision.action == "halt":
@@ -160,9 +180,15 @@ def run_tick(config_path: str = "config.yaml") -> int:
             f"Órdenes canceladas: {canceled}\n"
             f"Base vendido a mercado: {sold:.8f}\n"
             f"Equity: {equity:.2f} {mi.quote}\n"
-            "Reanudar: revisar mercado y ejecutar init_grid"
+            f"Reanudar: revisar mercado y ejecutar {init_cmd}"
         )
         return 3
+
+    # --- Bifurcación por estrategia -------------------------------
+    if cfg.strategy == "trend":
+        return _tick_trend(
+            cfg, ex, mi, state, notifier, equity=equity, price=price, bal=bal
+        )
 
     # --- Compounding -------------------------------------------------
     order_value = _apply_compounding(cfg, state, equity, mi.min_notional)
@@ -296,6 +322,159 @@ def _build_report(
         f"Acumulado: {state.fills_total} fills · comisiones {state.cum_fees_quote:.2f} {q}"
     )
     lines.append(f"Valor/orden: {order_value:.2f} {q}")
+    return "\n".join(lines)
+
+
+# ===================================================================== #
+#  Estrategia: seguidor de tendencia
+# ===================================================================== #
+def _tick_trend(
+    cfg: Config,
+    ex: Exchange,
+    mi,
+    state: BotState,
+    notifier: Notifier,
+    *,
+    equity: float,
+    price: float,
+    bal: dict,
+) -> int:
+    assert cfg.trend is not None
+    tf_ms = _TF_MS[cfg.trend.timeframe]
+    since = int(_now().timestamp() * 1000) - (cfg.trend.lookback_bars + 3) * tf_ms
+    candles = ex.ohlcv(cfg.symbol, cfg.trend.timeframe, since, cfg.trend.lookback_bars + 5)
+    closes = [c[4] for c in candles[:-1]]  # descarta la vela aún en curso
+
+    prev_entry = state.entry_price
+
+    sig = trend.evaluate(
+        closes=closes,
+        price=price,
+        in_position=state.in_position,
+        high_water=state.high_water_price,
+        ema_fast_period=cfg.trend.ema_fast,
+        ema_slow_period=cfg.trend.ema_slow,
+        trail_pct=cfg.trend.trail_pct,
+        exit_on_cross=cfg.trend.exit_on_cross,
+    )
+    log.info("Trend: %s | %s", sig.action, sig.reason)
+
+    res = reconcile_trend(
+        ex, symbol=cfg.symbol, signal=sig, market=mi, balances=bal, price=price
+    )
+    log.info("Trend reconcile: %s", res.summary())
+
+    if res.action == "bought":
+        state.in_position = True
+        state.entry_price = price
+        state.high_water_price = price
+        state.position_since_iso = _now().isoformat(timespec="seconds")
+    elif res.action == "sold":
+        state.in_position = False
+        state.entry_price = 0.0
+        state.high_water_price = 0.0
+        state.position_since_iso = ""
+    elif state.in_position:
+        state.high_water_price = max(state.high_water_price, price)
+
+    trades_summary = TradeSummary()
+    try:
+        trades = ex.recent_trades(cfg.symbol, state.last_trade_ts or None)
+        trades_summary = summarize_new_trades(
+            trades, state.last_trade_ts, quote=mi.quote, base=mi.base, price=price
+        )
+        state.fills_total += trades_summary.n_fills
+        state.cum_fees_quote += trades_summary.fees_quote
+        state.last_trade_ts = trades_summary.newest_ts
+    except Exception as exc:  # noqa: BLE001
+        log.warning("No se pudo actualizar la contabilidad de trades: %s", exc)
+
+    heartbeat_due = _due(state.last_heartbeat_iso, cfg.runtime.heartbeat_hours / 24.0)
+    notify = res.changed or heartbeat_due
+    if heartbeat_due:
+        state.last_heartbeat_iso = _now().isoformat(timespec="seconds")
+
+    state.touch_run()
+    save_state(cfg.secrets.state_dir, state)
+    equitylog.append(
+        cfg.secrets.state_dir,
+        equity=equity,
+        price=price,
+        fills=state.fills_total,
+        fees=state.cum_fees_quote,
+    )
+
+    if notify:
+        notifier.send(
+            _build_report_trend(
+                cfg, mi, state, sig, res, equity=equity, price=price, prev_entry=prev_entry
+            )
+        )
+    return 0
+
+
+def _build_report_trend(
+    cfg: Config,
+    mi,
+    state: BotState,
+    sig,
+    res,
+    *,
+    equity: float,
+    price: float,
+    prev_entry: float,
+) -> str:
+    """Mensaje de Telegram para la estrategia trend. Primera línea = qué pasó:
+
+      🟢 ENTRÓ    -> compró todo, ahora en BTC
+      🔴 SALIÓ     -> vendió todo, ahora en USDT (con % de la operación)
+      📊 resumen   -> heartbeat: en qué lado estás y dónde tienes el stop
+    """
+    q, base = mi.quote, mi.base
+    pnl = equity - state.start_equity if state.start_equity else 0.0
+    pct = (pnl / state.start_equity * 100.0) if state.start_equity else 0.0
+    lines: list[str] = []
+
+    if res.action == "bought":
+        lines.append(f"🟢 <b>{cfg.symbol} · ENTRÓ a {base}</b>")
+        lines.append(f"Comprado @ {price:.0f} {q} con ~{res.quote_delta:.2f} {q}")
+        lines.append(_esc(sig.reason))
+    elif res.action == "sold":
+        lines.append(f"🔴 <b>{cfg.symbol} · SALIÓ a {q}</b>")
+        if prev_entry:
+            g = (price / prev_entry - 1.0) * 100.0
+            lines.append(f"Vendido @ {price:.0f} · entrada {prev_entry:.0f} → <b>{g:+.1f}%</b>")
+        lines.append(_esc(sig.reason))
+    elif state.in_position:
+        hw = state.high_water_price or price
+        stop = hw * (1.0 - cfg.trend.trail_pct)
+        from_hw = (price / hw - 1.0) * 100.0
+        to_stop = (stop / price - 1.0) * 100.0
+        op_pct = (price / state.entry_price - 1.0) * 100.0 if state.entry_price else 0.0
+        lines.append(f"📊 <b>{cfg.symbol} · EN {base}</b>  (operación {op_pct:+.1f}%)")
+        lines.append(
+            f"Entrada {state.entry_price:.0f} · máx {hw:.0f} ({from_hw:+.1f}%) · "
+            f"stop {stop:.0f} ({to_stop:+.1f}%)"
+        )
+    else:
+        lines.append(f"📊 <b>{cfg.symbol} · EN {q}</b>  (fuera de mercado)")
+        lines.append(_esc(sig.reason))
+
+    lines.append("———")
+    lines.append(f"Equity: {equity:.2f} {q}  ·  PnL total {pnl:+.2f} ({pct:+.2f}%)")
+    var = equitylog.variations(cfg.secrets.state_dir, equity)
+    if var["day"] is not None:
+        wk = f"{var['week']:+.2f}" if var["week"] is not None else "—"
+        wk_lbl = "Semana (desde inicio)" if var["week_since_start"] else "Semana (~7d)"
+        lines.append(f"Día (~24h): {var['day']:+.2f} {q}  ·  {wk_lbl}: {wk} {q}")
+    txt = "alcista ↑" if sig.uptrend else "bajista ↓"
+    lines.append(
+        f"Precio: {price:.0f} {q}  ·  EMA{cfg.trend.ema_fast} {sig.ema_fast:.0f} / "
+        f"EMA{cfg.trend.ema_slow} {sig.ema_slow:.0f}  ({txt})"
+    )
+    lines.append(
+        f"Acumulado: {state.fills_total} operaciones · comisiones {state.cum_fees_quote:.2f} {q}"
+    )
     return "\n".join(lines)
 
 

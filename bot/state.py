@@ -30,17 +30,24 @@ def _now_iso() -> str:
 
 @dataclass
 class BotState:
-    grid_id: str = ""
+    grid_id: str = ""                    # id de la configuración activa (grid o trend)
+    strategy: str = "grid"              # "grid" | "trend"
     halted: bool = False
     halt_reason: str = ""
 
-    start_equity: float = 0.0            # equity al ejecutar init_grid
+    start_equity: float = 0.0            # equity al inicializar
     peak_equity: float = 0.0             # máximo de equity alcanzado
-    order_value_quote: float = 0.0       # valor por orden vigente (crece con el compounding)
+    order_value_quote: float = 0.0       # (grid) valor por orden vigente
 
     cum_fees_quote: float = 0.0          # comisiones pagadas acumuladas (aprox., en quote)
-    fills_total: int = 0                 # nº de órdenes del grid ejecutadas
+    fills_total: int = 0                 # nº de órdenes ejecutadas
     last_trade_ts: int = 0              # timestamp (ms) del último trade contabilizado
+
+    # --- Estado de la estrategia trend (una sola posición) ---
+    in_position: bool = False           # True = estás en BASE (BTC); False = en QUOTE
+    entry_price: float = 0.0            # precio de la entrada vigente
+    high_water_price: float = 0.0       # máximo de precio alcanzado desde la entrada
+    position_since_iso: str = ""
 
     last_run_iso: str = ""
     last_resize_iso: str = ""
