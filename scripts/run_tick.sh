@@ -24,5 +24,8 @@ fi
   echo "===== tick $(date '+%Y-%m-%d %H:%M:%S %z') ====="
   "$REPO/.venv/bin/python3" -m bot.main
   echo "----- fin tick (exit $?) -----"
+  # Paper-trade en la sombra del seguidor de tendencia (sin dinero real).
+  "$REPO/.venv/bin/python3" -m scripts.paper_trend
+  echo "----- fin paper_trend (exit $?) -----"
   echo
 } >> "$LOG" 2>&1
