@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import ccxt
 from tenacity import (
+    before_sleep_log,
     retry,
     retry_if_exception_type,
     stop_after_attempt,
@@ -28,11 +29,13 @@ _TRANSIENT = (
     ccxt.DDoSProtection,
     ccxt.ExchangeNotAvailable,
 )
+TRANSIENT_EXCEPTIONS = _TRANSIENT
 
 _retry = retry(
     retry=retry_if_exception_type(_TRANSIENT),
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=1, min=2, max=30),
+    before_sleep=before_sleep_log(log, logging.WARNING),
     reraise=True,
 )
 
@@ -75,6 +78,7 @@ class Exchange:
         self.dry_run = dry_run
         self.public_only = not (api_key and api_secret)
         params: dict = {
+            "timeout": 30000,  # 30 s de timeout para tolerar picos de latencia de Binance
             "enableRateLimit": True,
             "options": {
                 "defaultType": "spot",
@@ -92,6 +96,10 @@ class Exchange:
         if testnet:
             self._client.set_sandbox_mode(True)
             log.warning("Binance en modo TESTNET (dinero falso).")
+        self._load_markets()
+
+    @_retry
+    def _load_markets(self) -> None:
         self._client.load_markets()
 
     @classmethod

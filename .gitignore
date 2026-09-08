@@ -10,3 +10,4 @@ __pycache__/
 state/
 _state/
 *.log
+*.code-workspace

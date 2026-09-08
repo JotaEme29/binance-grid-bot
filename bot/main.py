@@ -15,7 +15,7 @@ from html import escape as _esc
 from . import equitylog, risk, trend
 from .accounting import TradeSummary, summarize_new_trades
 from .config import Config, load_config
-from .exchange import Exchange
+from .exchange import Exchange, TRANSIENT_EXCEPTIONS
 from .logging_setup import setup_logging
 from .notify import Notifier
 from .state import BotState, load_state, save_state
@@ -484,6 +484,13 @@ def main() -> int:
     except ValueError as exc:  # configuración inválida
         log.error("Configuración: %s", exc)
         return 2
+    except TRANSIENT_EXCEPTIONS as exc:
+        log.warning(
+            "Fallo temporal de conexión o timeout con Binance tras reintentos: %s. "
+            "Se reintentará en el próximo tick.",
+            exc,
+        )
+        return 1
     except Exception as exc:  # noqa: BLE001
         log.exception("Error inesperado en el tick: %s", exc)
         try:
