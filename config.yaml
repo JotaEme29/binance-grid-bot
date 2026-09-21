@@ -9,7 +9,7 @@
 symbol: "BTC/USDT"
 
 # Estrategia activa: "grid" (por defecto) o "trend" (seguidor de tendencia).
-strategy: "grid"
+strategy: "trend"
 
 # --- Seguidor de tendencia (solo si strategy: "trend") -------------
 # Una sola posición: todo en BASE o todo en QUOTE.
