@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 from bot.exchange import MarketInfo
 from bot.strategy_trend import reconcile_trend
-from bot.trend import ema, evaluate
+from bot.trend import ema, evaluate, high_since
 
 FAST, SLOW, TRAIL = 10, 50, 0.20
 
@@ -166,3 +166,34 @@ def test_reconcile_hold_no_hace_nada():
     )
     assert r.action == "none"
     assert not ex.bought and not ex.sold
+
+
+# --- high_since: máximos que el bot no vio (Mac dormido) ---------------------
+_DAY = 86_400_000
+_CANDLES = [  # [ts, open, high, low, close, vol]
+    [0 * _DAY, 100.0, 130.0, 95.0, 110.0, 1.0],   # día de la entrada (máx previo a la compra)
+    [1 * _DAY, 110.0, 125.0, 105.0, 120.0, 1.0],
+    [2 * _DAY, 120.0, 140.0, 115.0, 118.0, 1.0],  # pico mientras el bot dormía
+    [3 * _DAY, 118.0, 121.0, 112.0, 115.0, 1.0],  # vela en curso
+]
+
+
+def test_high_since_ignora_la_vela_de_entrada():
+    # Entrada a mitad del día 0: su máximo (130) puede ser anterior a la compra.
+    assert high_since(_CANDLES, since_ms=_DAY // 2) == 140.0
+    assert high_since(_CANDLES[:2], since_ms=_DAY // 2) == 125.0
+
+
+def test_high_since_sin_velas_posteriores_devuelve_cero():
+    assert high_since(_CANDLES, since_ms=10 * _DAY) == 0.0
+    assert high_since([], since_ms=0) == 0.0
+
+
+def test_trailing_usa_el_maximo_recuperado():
+    # Sin recuperar el pico el stop estaría en 0.8*120=96 y no saldría a 110;
+    # con el pico de 140 el stop sube a 112 y 110 lo dispara.
+    hw = max(120.0, high_since(_CANDLES, since_ms=_DAY // 2))
+    sig = _sig(in_position=True, high_water=hw, price=110.0)
+    assert sig.action == "exit"
+    assert "trailing" in sig.reason
+    assert _sig(in_position=True, high_water=120.0, price=110.0).action == "hold"
