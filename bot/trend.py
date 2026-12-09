@@ -29,6 +29,21 @@ def ema(values: list[float], period: int) -> list[float]:
     return out
 
 
+def high_since(candles: list[list[float]], since_ms: int) -> float:
+    """Máximo (`high`) de las velas que ABRIERON en `since_ms` o después.
+
+    Sirve para recuperar el "high water" que el bot no vio porque no se
+    ejecutó (Mac dormido, cortes de red...). Solo cuenta velas abiertas tras la
+    entrada: el máximo de la vela del día de compra puede ser ANTERIOR a la
+    compra y subiría el stop de forma injusta. Incluye la vela en curso.
+
+    `candles` en formato ccxt: [ts_open_ms, open, high, low, close, volume].
+    Devuelve 0.0 si no hay ninguna vela que cumpla.
+    """
+    highs = [float(c[2]) for c in candles if int(c[0]) >= since_ms]
+    return max(highs) if highs else 0.0
+
+
 @dataclass(frozen=True)
 class TrendSignal:
     action: str          # "enter" | "exit" | "hold"

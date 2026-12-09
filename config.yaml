@@ -59,7 +59,7 @@ compounding:
 # En una parada "a la baja" ademas vende todo el base a USDT (queda plano).
 # Para reanudar hay que ejecutar `python -m scripts.init_grid` a mano.
 risk:
-  min_equity_quote: 150.0        # suelo de capital total; por debajo => parada
+  min_equity_quote: 110.0        # suelo de capital total; por debajo => parada (bajado de 150 a 110 el 2026-12-06: con ~146 de capital, que actúe antes el trailing 20%)
   max_drawdown_pct: 15.0         # caida maxima desde el maximo de equity alcanzado
   price_band_buffer_pct: 0.02    # margen fuera de [lower, upper] antes de parar
   flatten_on_downside_halt: true # en parada a la baja, market-sell de todo el base a USDT

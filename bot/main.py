@@ -347,6 +347,22 @@ def _tick_trend(
 
     prev_entry = state.entry_price
 
+    # Recupera máximos que el bot no vio por no ejecutarse (Mac dormido, cortes):
+    # el trailing stop debe medirse desde el máximo REAL desde la entrada, no
+    # solo desde los precios que llegamos a muestrear.
+    if state.in_position and state.position_since_iso:
+        try:
+            since_ms = int(datetime.fromisoformat(state.position_since_iso).timestamp() * 1000)
+            missed_high = trend.high_since(candles, since_ms)
+            if missed_high > state.high_water_price:
+                log.info(
+                    "High water actualizado con velas: %.0f -> %.0f",
+                    state.high_water_price, missed_high,
+                )
+                state.high_water_price = missed_high
+        except ValueError as exc:
+            log.warning("position_since_iso ilegible (%r): %s", state.position_since_iso, exc)
+
     sig = trend.evaluate(
         closes=closes,
         price=price,

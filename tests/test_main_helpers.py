@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from bot.main import _clamp_step, _due
 
@@ -71,8 +72,15 @@ def test_main_unexpected_error_notifies_telegram(monkeypatch) -> None:
         def send(self, msg):
             notified.append(msg)
 
+    # Config falsa: el test no debe depender de config.yaml/.env del entorno
+    # (en CI no hay .env y load_config fallaría antes de notificar).
+    fake_cfg = SimpleNamespace(
+        secrets=SimpleNamespace(telegram_bot_token="t", telegram_chat_id="c")
+    )
+
     monkeypatch.setattr("bot.main.run_tick", mock_run_tick)
     monkeypatch.setattr("bot.main.Notifier", MockNotifier)
+    monkeypatch.setattr("bot.main.load_config", lambda: fake_cfg)
 
     exit_code = main()
     assert exit_code == 1
